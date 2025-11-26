@@ -1,9 +1,9 @@
 # digit_draw_gui.py
 #
 # Improved version:
-# - Crops the drawn digit
-# - Centers it in 28x28
-# - Then predicts
+# - Crop from original 280x280 canvas
+# - Resize digit and center in 28x28
+# - Then predict using MNIST CNN
 
 import tkinter as tk
 from tkinter import messagebox
@@ -15,9 +15,9 @@ import os
 
 # ------------- CONFIG -------------
 MODEL_PATH = "mnist_cnn.h5"
-CANVAS_WIDTH = 280   # big canvas, later resized to 28x28
+CANVAS_WIDTH = 280   # big drawing area
 CANVAS_HEIGHT = 280
-BRUSH_SIZE = 12      # you can try 10 as well
+BRUSH_SIZE = 12      # you can try 10–14
 BG_COLOR = "white"
 FG_COLOR = "black"
 
@@ -27,9 +27,12 @@ class DigitApp:
         self.root = root
         self.root.title("Handwritten Digit Recognizer (MNIST)")
 
-        # Load model
+        # Load trained model
         if not os.path.exists(MODEL_PATH):
-            messagebox.showerror("Error", f"Model file '{MODEL_PATH}' not found.\nRun train_mnist_cnn.py first.")
+            messagebox.showerror(
+                "Error",
+                f"Model file '{MODEL_PATH}' not found.\nRun train_mnist_cnn.py first."
+            )
             self.root.destroy()
             return
 
@@ -43,7 +46,6 @@ class DigitApp:
             bg=BG_COLOR
         )
         self.canvas.grid(row=0, column=0, columnspan=4, padx=10, pady=10)
-
         self.canvas.bind("<B1-Motion>", self.draw)
 
         # Buttons
@@ -54,7 +56,11 @@ class DigitApp:
         self.clear_button.grid(row=1, column=1, pady=5, padx=5, sticky="ew")
 
         # Label
-        self.pred_label = tk.Label(self.root, text="Draw a digit (0-9) and click Predict", font=("Arial", 14))
+        self.pred_label = tk.Label(
+            self.root,
+            text="Draw a digit (0-9) and click Predict",
+            font=("Arial", 14)
+        )
         self.pred_label.grid(row=1, column=2, columnspan=2, pady=5, padx=5)
 
     # ----------------- Drawing -----------------
@@ -63,58 +69,54 @@ class DigitApp:
         r = BRUSH_SIZE
         self.canvas.create_oval(
             x - r, y - r, x + r, y + r,
-            fill=FG_COLOR, outline=FG_COLOR
+            fill=FG_COLOR,
+            outline=FG_COLOR
         )
 
     def clear_canvas(self):
         self.canvas.delete("all")
         self.pred_label.config(text="Draw a digit (0-9) and click Predict")
 
-    # ----------------- Preprocess -----------------
+    # ----------------- Image capture -----------------
     def _grab_canvas_image(self):
-        """Grab the canvas area as a Pillow Image (grayscale, inverted)."""
+        """Grab the canvas area as a grayscale inverted Pillow Image."""
         self.canvas.update()
 
-        # Absolute coordinates of canvas on screen
+        # Absolute coordinates of canvas on the screen
         x = self.root.winfo_rootx() + self.canvas.winfo_x()
         y = self.root.winfo_rooty() + self.canvas.winfo_y()
         x1 = x + self.canvas.winfo_width()
         y1 = y + self.canvas.winfo_height()
 
-        img = ImageGrab.grab(bbox=(x, y, x1, y1))  # screenshot
+        img = ImageGrab.grab(bbox=(x, y, x1, y1))  # 280x280 screenshot
         img = img.convert("L")                     # grayscale
-        img = ImageOps.invert(img)                 # white digit, black bg (like MNIST)
+        img = ImageOps.invert(img)                 # white digit on black background
         return img
 
+    # ----------------- Preprocess for MNIST -----------------
     def _preprocess_for_mnist(self):
         """
-        Convert the canvas drawing into a 28x28 centered digit,
-        similar to MNIST style.
-        Returns a (28, 28) float32 array in [0,1].
+        Convert the canvas drawing into a 28x28 centered digit image,
+        similar to MNIST. Returns (28, 28) float32 array in [0, 1].
         """
-        img = self._grab_canvas_image()
-
-        # First rough resize to 28x28
-        img = img.resize((28, 28), Image.Resampling.LANCZOS)
+        img = self._grab_canvas_image()           # 280x280 grayscale, inverted
         arr = np.array(img)
 
-        # Binarize to remove grey noise
-        arr = np.where(arr > 50, 255, 0).astype("uint8")
-
-        # Find bounding box of the digit
-        coords = np.column_stack(np.where(arr > 0))
+        # Find pixels where the digit exists (non-background)
+        # Threshold can be tuned if needed
+        coords = np.column_stack(np.where(arr > 20))
 
         if coords.size == 0:
-            # Nothing drawn
+            # Nothing drawn – return blank image
             return np.zeros((28, 28), dtype="float32")
 
+        # Bounding box of the digit in 280x280 image
         y_min, x_min = coords.min(axis=0)
         y_max, x_max = coords.max(axis=0)
 
-        # Crop to bounding box
-        cropped = arr[y_min:y_max + 1, x_min:x_max + 1]
+        cropped = arr[y_min:y_max + 1, x_min:x_max + 1]  # still large resolution
 
-        # Resize the cropped digit so that the longest side is 20
+        # Resize cropped digit so that its largest side is 20 pixels
         cropped_pil = Image.fromarray(cropped)
         w, h = cropped_pil.size
         max_side = max(w, h)
@@ -123,7 +125,7 @@ class DigitApp:
         new_h = max(1, int(h * scale))
         cropped_pil = cropped_pil.resize((new_w, new_h), Image.Resampling.LANCZOS)
 
-        # Create a new 28x28 image and paste the 20x20 (or less) digit in the center
+        # Create final 28x28 black canvas and paste the digit at the center
         final_img = Image.new("L", (28, 28), color=0)
         top_left_x = (28 - new_w) // 2
         top_left_y = (28 - new_h) // 2
@@ -132,11 +134,11 @@ class DigitApp:
         final_arr = np.array(final_img).astype("float32") / 255.0
         return final_arr
 
-    # ----------------- Predict -----------------
+    # ----------------- Prediction -----------------
     def predict_digit(self):
         img_array = self._preprocess_for_mnist()
 
-        # Add channel + batch dims: (28, 28) -> (1, 28, 28, 1)
+        # Add channel and batch dimensions: (28, 28) -> (1, 28, 28, 1)
         img_array = np.expand_dims(img_array, axis=-1)
         img_array = np.expand_dims(img_array, axis=0)
 
